@@ -19,6 +19,7 @@ use crate::events::{
 };
 
 type HmacSha256 = Hmac<Sha256>;
+const INFLIGHT_LOCK_TTL_SECS: u64 = 60;
 
 #[derive(Debug, thiserror::Error, Status)]
 #[non_exhaustive]
@@ -50,6 +51,10 @@ pub enum WebhookError {
     #[error("Webhook payload is missing required fields for this event type.")]
     #[status(422)]
     InvalidEventData,
+
+    #[error("Webhook delivery is currently being processed; please retry.")]
+    #[status(503)]
+    InProgress,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,13 +260,7 @@ pub async fn handle(config: Section<ResendConfig>, request: Request) -> laravel:
     )?;
 
     let dedup_key = format!("resend:webhook:{svix_id}");
-    let claimed = cache::add(
-        &dedup_key,
-        true,
-        Duration::from_secs(config.dedup_ttl_seconds()),
-    )
-    .await?;
-    if !claimed {
+    if cache::get::<bool>(&dedup_key).await? == Some(true) {
         tracing::info!(
             svix_id = %svix_id,
             event_type = %envelope.event_type,
@@ -270,33 +269,71 @@ pub async fn handle(config: Section<ResendConfig>, request: Request) -> laravel:
         return Ok(Json(json!({ "received": true, "duplicate": true })).into_response());
     }
 
-    let dispatch_result: laravel::Result<()> = async {
-        ResendWebhookReceived {
-            webhook_id: svix_id.clone(),
-            webhook_timestamp,
-            event_type: envelope.event_type.clone(),
-            data: envelope.data,
-        }
-        .dispatch()
-        .await?;
-
-        dispatch_parsed(typed).await?;
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = dispatch_result {
-        let _ = cache::forget(&dedup_key).await;
-        tracing::error!(
-            svix_id = %svix_id,
-            event_type = %envelope.event_type,
-            error = %err,
-            "Resend webhook listener failed; released dedup claim for retry"
+    let configured_ttl = config.dedup_ttl_seconds();
+    let dedup_ttl = config.effective_dedup_ttl_seconds(tolerance);
+    if dedup_ttl > configured_ttl {
+        tracing::warn!(
+            configured_ttl,
+            effective_ttl = dedup_ttl,
+            tolerance,
+            "Clamped RESEND_WEBHOOK_DEDUP_TTL_SECONDS up to cover the full replay window"
         );
-        return Err(err);
     }
 
-    Ok(Json(json!({ "received": true })).into_response())
+    let lock_key = format!("resend:webhook:inflight:{svix_id}");
+    let outcome = cache::lock(&lock_key, Duration::from_secs(INFLIGHT_LOCK_TTL_SECS))?
+        .get(|| async {
+            if cache::get::<bool>(&dedup_key).await? == Some(true) {
+                return Ok(true);
+            }
+
+            ResendWebhookReceived {
+                webhook_id: svix_id.clone(),
+                webhook_timestamp,
+                event_type: envelope.event_type.clone(),
+                data: envelope.data,
+            }
+            .dispatch()
+            .await?;
+
+            dispatch_parsed(typed).await?;
+
+            cache::put(&dedup_key, true, Duration::from_secs(dedup_ttl)).await?;
+            Ok(false)
+        })
+        .await;
+
+    match outcome {
+        Ok(Some(true)) => {
+            tracing::info!(
+                svix_id = %svix_id,
+                event_type = %envelope.event_type,
+                "Skipping duplicate Resend webhook delivery"
+            );
+            Ok(Json(json!({ "received": true, "duplicate": true })).into_response())
+        }
+        Ok(Some(false)) => Ok(Json(json!({ "received": true })).into_response()),
+        Ok(None) => {
+            if cache::get::<bool>(&dedup_key).await? == Some(true) {
+                return Ok(Json(json!({ "received": true, "duplicate": true })).into_response());
+            }
+            tracing::info!(
+                svix_id = %svix_id,
+                event_type = %envelope.event_type,
+                "Resend webhook delivery is already in progress; requesting retry"
+            );
+            Err(WebhookError::InProgress.into())
+        }
+        Err(err) => {
+            tracing::error!(
+                svix_id = %svix_id,
+                event_type = %envelope.event_type,
+                error = %err,
+                "Resend webhook listener failed; lock released without marking delivery complete"
+            );
+            Err(err)
+        }
+    }
 }
 
 fn parse_typed_event(

@@ -185,14 +185,31 @@ impl ResendConfig {
             .unwrap_or(DEFAULT_WEBHOOK_DEDUP_TTL_SECS)
     }
 
+    /// Returns the effective deduplication TTL, guaranteed to cover the entire
+    /// `[-tolerance, +tolerance]` signature replay window (`>= 2 * tolerance + 1` seconds).
+    #[must_use]
+    pub fn effective_dedup_ttl_seconds(&self, tolerance_seconds: u64) -> u64 {
+        let min_ttl = tolerance_seconds.saturating_mul(2).saturating_add(1);
+        self.dedup_ttl_seconds().max(min_ttl)
+    }
+
     pub fn normalized_webhook_path(&self) -> Result<String, String> {
-        let trimmed = self.webhook_path.trim();
-        if !trimmed.starts_with('/') || trimmed.contains("//") || trimmed.len() < 2 {
+        let trimmed = self.webhook_path.trim().trim_end_matches('/');
+        if !trimmed.starts_with('/')
+            || trimmed.len() < 2
+            || trimmed.contains("//")
+            || trimmed.contains("..")
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
             return Err(format!(
-                "Invalid RESEND_WEBHOOK_PATH '{trimmed}'; must start with '/'."
+                "Invalid RESEND_WEBHOOK_PATH '{trimmed}'; must be a clean root-relative path starting with '/'."
             ));
         }
-        Ok(trimmed.trim_end_matches('/').to_owned())
+        Ok(trimmed.to_owned())
     }
 }
 

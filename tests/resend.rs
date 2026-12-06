@@ -306,3 +306,110 @@ async fn client_batch_scheduled_cancel_and_contacts_work(
 
     Ok(())
 }
+
+#[test]
+fn dedup_ttl_always_covers_full_replay_window() {
+    let mut cfg = ResendConfig::new("re_test");
+    cfg.webhook_tolerance_seconds = 300;
+    cfg.webhook_dedup_ttl_seconds = 5;
+    assert_eq!(cfg.effective_dedup_ttl_seconds(300), 601);
+
+    cfg.webhook_dedup_ttl_seconds = 86_400;
+    assert_eq!(cfg.effective_dedup_ttl_seconds(300), 86_400);
+
+    cfg.webhook_path = "webhooks/no-slash".into();
+    assert!(cfg.normalized_webhook_path().is_err());
+    cfg.webhook_path = "/webhooks/resend?foo=1".into();
+    assert!(cfg.normalized_webhook_path().is_err());
+}
+
+#[tokio::test]
+async fn invalid_webhook_path_fails_boot_when_webhooks_enabled() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(ResendServiceProvider);
+        })
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("RESEND_API_KEY", "re_test_123456"),
+            ("RESEND_WEBHOOKS_ENABLED", "true"),
+            ("RESEND_WEBHOOK_SECRET", &sample_secret()),
+            ("RESEND_WEBHOOK_PATH", "webhooks/no-leading-slash"),
+        ])
+        .create();
+
+    let err = app
+        .boot()
+        .await
+        .expect_err("invalid RESEND_WEBHOOK_PATH must fail boot when webhooks enabled");
+    assert!(
+        err.to_string().contains("Invalid RESEND_WEBHOOK_PATH"),
+        "unexpected boot error: {err}"
+    );
+}
+
+#[laravel::test(app = create)]
+async fn inflight_webhook_returns_503_until_completed_instead_of_false_duplicate(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+    let secret = sample_secret();
+    let now = laravel::now().timestamp().as_second();
+    let svix_id = "svix_inflight_race_1";
+
+    let body = json!({
+        "type": "email.delivered",
+        "data": { "email_id": "em_inflight_1", "to": ["alice@example.com"] }
+    })
+    .to_string();
+    let sig = sign_resend_webhook(&secret, svix_id, now, body.as_bytes());
+
+    // Simulate another worker currently holding the in-flight processing lock.
+    let inflight = laravel::cache::lock(
+        &format!("resend:webhook:inflight:{svix_id}"),
+        std::time::Duration::from_secs(60),
+    )?;
+    assert!(inflight.acquire().await?);
+
+    // Concurrent retry while in flight MUST receive 503 (retryable), NOT 200 duplicate!
+    app.post("/webhooks/resend")
+        .header("svix-id", svix_id)
+        .header("svix-timestamp", now.to_string())
+        .header("svix-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .await
+        .assert_status(503);
+    events.assert_not_dispatched::<ResendEmailDelivered>();
+
+    // Once the failed/cancelled first attempt releases its lock without marking complete,
+    // the retry succeeds and dispatches the event once.
+    assert!(inflight.release().await?);
+
+    app.post("/webhooks/resend")
+        .header("svix-id", svix_id)
+        .header("svix-timestamp", now.to_string())
+        .header("svix-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .await
+        .assert_ok();
+    events.assert_dispatched_times::<ResendEmailDelivered>(1);
+
+    // Subsequent delivery after completion returns 200 duplicate without re-dispatching.
+    let dup = app
+        .post("/webhooks/resend")
+        .header("svix-id", svix_id)
+        .header("svix-timestamp", now.to_string())
+        .header("svix-signature", &sig)
+        .header("content-type", "application/json")
+        .body(body)
+        .await;
+    dup.assert_ok();
+    let dup_json: Value = dup.json();
+    assert_eq!(dup_json["duplicate"], true);
+    events.assert_dispatched_times::<ResendEmailDelivered>(1);
+
+    Ok(())
+}

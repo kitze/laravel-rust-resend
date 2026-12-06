@@ -17,7 +17,7 @@ pub mod types;
 pub mod webhook;
 
 use laravel::config::{Config, Env};
-use laravel::container::Registrar;
+use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
 pub use crate::client::ResendClient;
@@ -52,11 +52,27 @@ impl ServiceProvider for ResendServiceProvider {
             Ok(ResendClient::new(config))
         });
 
-        let webhook_path = resend_cfg
-            .normalized_webhook_path()
-            .unwrap_or_else(|_| "/webhooks/resend".into());
+        let webhook_path = match resend_cfg.normalized_webhook_path() {
+            Ok(path) => path,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "Invalid RESEND_WEBHOOK_PATH; falling back to '/webhooks/resend'"
+                );
+                "/webhooks/resend".into()
+            }
+        };
         app.routing().routes(move |route| {
             route.post(&webhook_path, webhook::handle);
         });
+    }
+
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        let cfg = app.config().section::<ResendConfig>();
+        if cfg.webhooks_enabled {
+            cfg.normalized_webhook_path()
+                .map_err(ResendError::InvalidConfig)?;
+        }
+        Ok(())
     }
 }
