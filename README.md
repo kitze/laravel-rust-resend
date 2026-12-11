@@ -201,7 +201,7 @@ Resend API client \(batch, scheduled, cancel, audiences/contacts\), verified Svi
 
 # laravel-rust-resend
 
-Resend REST API client (batch, scheduled, cancel, audiences/contacts), verified Svix / Standard Webhooks HMAC-SHA256 endpoint with cache deduplication, and typed Laravel events for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Resend REST API client (batch, scheduled, cancel, audiences/contacts), verified Svix / Standard Webhooks HMAC-SHA256 endpoint with cache deduplication, and typed Laravel events for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 
