@@ -117,7 +117,6 @@ pub struct SendEmailResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BatchSendResponse {
-    #[serde(default)]
     pub data: Vec<SendEmailResponse>,
 }
 

@@ -41,6 +41,11 @@ struct ResendApiErrorBody {
     message: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct DeleteContactResponse {
+    deleted: bool,
+}
+
 impl ResendClient {
     #[must_use]
     pub fn new(config: ResendConfig) -> Self {
@@ -58,6 +63,7 @@ impl ResendClient {
         request: &SendEmailRequest,
     ) -> Result<SendEmailResponse, ResendError> {
         validate_email_request(request)?;
+        let idem = validate_optional_idempotency_key(request.idempotency_key.as_deref())?;
         let (base, key) = self.ready()?;
         let url = format!("{base}/emails");
         let mut req = HTTP_CLIENT
@@ -65,12 +71,7 @@ impl ResendClient {
             .token(key)
             .timeout(self.config.timeout())
             .json(request);
-        if let Some(idem) = request
-            .idempotency_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(idem) = idem {
             req = req.header("Idempotency-Key", idem);
         }
         let response = req
@@ -91,8 +92,9 @@ impl ResendClient {
                 "Batch size must be between 1 and {MAX_BATCH_EMAILS} emails."
             )));
         }
+        let idem = validate_optional_idempotency_key(idempotency_key)?;
         for item in emails {
-            validate_email_request(item)?;
+            validate_batch_item(item)?;
         }
 
         let (base, key) = self.ready()?;
@@ -102,14 +104,27 @@ impl ResendClient {
             .token(key)
             .timeout(self.config.timeout())
             .json(emails);
-        if let Some(idem) = idempotency_key.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(idem) = idem {
             req = req.header("Idempotency-Key", idem);
         }
         let response = req
             .send()
             .await
             .map_err(|err| ResendError::Http(err.to_string()))?;
-        parse_json_response(response)
+        let status = response.status().as_u16();
+        let result: BatchSendResponse = parse_json_response(response)?;
+        if result.data.len() != emails.len() {
+            return Err(ResendError::Api {
+                status_code: status,
+                name: "unexpected_response".into(),
+                message: format!(
+                    "Expected {} batch results, received {}.",
+                    emails.len(),
+                    result.data.len()
+                ),
+            });
+        }
+        Ok(result)
     }
 
     /// Fetches delivery status and metadata for a sent or scheduled email (`GET /emails/{id}`).
@@ -186,10 +201,18 @@ impl ResendClient {
             .await
             .map_err(|err| ResendError::Http(err.to_string()))?;
         let status = response.status().as_u16();
-        if (200..300).contains(&status) {
+        if status == 204 {
             return Ok(());
         }
-        Err(api_error_from_response(response))
+        let result: DeleteContactResponse = parse_json_response(response)?;
+        if !result.deleted {
+            return Err(ResendError::Api {
+                status_code: status,
+                name: "deletion_not_confirmed".into(),
+                message: "Resend did not confirm contact deletion.".into(),
+            });
+        }
+        Ok(())
     }
 
     fn ready(&self) -> Result<(String, &str), ResendError> {
@@ -203,6 +226,45 @@ impl ResendClient {
             .map_err(ResendError::InvalidConfig)?;
         Ok((base, key))
     }
+}
+
+fn validate_optional_idempotency_key(raw: Option<&str>) -> Result<Option<&str>, ResendError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ResendError::InvalidRequest(
+            "`idempotency_key` must not be blank when provided.".into(),
+        ));
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(ResendError::InvalidRequest(
+            "`idempotency_key` must not contain control characters.".into(),
+        ));
+    }
+    Ok(Some(trimmed))
+}
+
+fn validate_batch_item(req: &SendEmailRequest) -> Result<(), ResendError> {
+    validate_email_request(req)?;
+    if req.idempotency_key.is_some() {
+        return Err(ResendError::InvalidRequest(
+            "Per-email idempotency keys are not supported in batches; provide a batch-level idempotency key instead."
+                .into(),
+        ));
+    }
+    if !req.attachments.is_empty() {
+        return Err(ResendError::InvalidRequest(
+            "Attachments are not supported in batch emails.".into(),
+        ));
+    }
+    if req.scheduled_at.is_some() {
+        return Err(ResendError::InvalidRequest(
+            "Scheduled delivery is not supported in batch emails.".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_email_request(req: &SendEmailRequest) -> Result<(), ResendError> {

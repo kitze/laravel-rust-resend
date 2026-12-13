@@ -31,9 +31,10 @@ pub use crate::types::{
     ResendContact, ResendDomain, ResendError, ResendTag, SendEmailRequest, SendEmailResponse,
     UpsertContactRequest,
 };
+#[allow(deprecated)]
+pub use crate::webhook::sign_resend_webhook;
 pub use crate::webhook::{
-    WebhookError, decode_webhook_secret, sign_resend_webhook, try_sign_resend_webhook,
-    verify_resend_webhook,
+    WebhookError, decode_webhook_secret, try_sign_resend_webhook, verify_resend_webhook,
 };
 
 /// Registers [`ResendClient`] singleton and mounts `POST /webhooks/resend` (fail-closed until
@@ -72,6 +73,16 @@ impl ServiceProvider for ResendServiceProvider {
         if cfg.webhooks_enabled {
             cfg.normalized_webhook_path()
                 .map_err(ResendError::InvalidConfig)?;
+            cfg.tolerance_seconds()
+                .map_err(ResendError::InvalidConfig)?;
+            let secret = cfg.webhook_secret().ok_or_else(|| {
+                ResendError::InvalidConfig(
+                    "RESEND_WEBHOOK_SECRET is required when webhooks are enabled.".into(),
+                )
+            })?;
+            decode_webhook_secret(secret).map_err(|_| {
+                ResendError::InvalidConfig("Invalid RESEND_WEBHOOK_SECRET.".into())
+            })?;
         }
         Ok(())
     }

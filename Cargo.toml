@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-resend"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -20,6 +20,7 @@ serde_json = "1"
 sha2 = "0.11"
 subtle = "2.6"
 thiserror = "2"
+tokio = { version = "1", features = ["macros", "time"] }
 tracing = "0.1"
 url = "2.5"
 

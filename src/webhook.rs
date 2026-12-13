@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::time::Duration;
 
 use base64::Engine;
@@ -20,6 +21,7 @@ use crate::events::{
 
 type HmacSha256 = Hmac<Sha256>;
 const INFLIGHT_LOCK_TTL_SECS: u64 = 60;
+const INFLIGHT_LOCK_RENEW_INTERVAL_SECS: u64 = INFLIGHT_LOCK_TTL_SECS / 3;
 
 #[derive(Debug, thiserror::Error, Status)]
 #[non_exhaustive]
@@ -116,6 +118,9 @@ fn sign_raw_timestamp(
 }
 
 /// Signs a payload using Svix / Standard Webhooks (`v1,<base64-hmac-sha256>`).
+#[deprecated(
+    note = "use `try_sign_resend_webhook` instead to handle invalid secrets without panicking"
+)]
 pub fn sign_resend_webhook(
     secret: &str,
     svix_id: &str,
@@ -281,25 +286,45 @@ pub async fn handle(config: Section<ResendConfig>, request: Request) -> laravel:
     }
 
     let lock_key = format!("resend:webhook:inflight:{svix_id}");
-    let outcome = cache::lock(&lock_key, Duration::from_secs(INFLIGHT_LOCK_TTL_SECS))?
+    let generic_done_key = format!("resend:webhook:generic:{svix_id}");
+    let typed_done_key = format!("resend:webhook:typed:{svix_id}");
+    let lock = cache::lock(&lock_key, Duration::from_secs(INFLIGHT_LOCK_TTL_SECS))?;
+    let outcome = lock
         .get(|| async {
-            if cache::get::<bool>(&dedup_key).await? == Some(true) {
-                return Ok(true);
-            }
+            run_with_lock_renewal(
+                &lock,
+                Duration::from_secs(INFLIGHT_LOCK_RENEW_INTERVAL_SECS),
+                async {
+                    if cache::get::<bool>(&dedup_key).await? == Some(true) {
+                        return Ok(true);
+                    }
 
-            ResendWebhookReceived {
-                webhook_id: svix_id.clone(),
-                webhook_timestamp,
-                event_type: envelope.event_type.clone(),
-                data: envelope.data,
-            }
-            .dispatch()
-            .await?;
+                    let dedup_duration = Duration::from_secs(dedup_ttl);
 
-            dispatch_parsed(typed).await?;
+                    if cache::get::<bool>(&generic_done_key).await? != Some(true) {
+                        ResendWebhookReceived {
+                            webhook_id: svix_id.clone(),
+                            webhook_timestamp,
+                            event_type: envelope.event_type.clone(),
+                            data: envelope.data,
+                        }
+                        .dispatch()
+                        .await?;
+                        cache::put(&generic_done_key, true, dedup_duration).await?;
+                    }
 
-            cache::put(&dedup_key, true, Duration::from_secs(dedup_ttl)).await?;
-            Ok(false)
+                    if !matches!(typed, ParsedTypedEvent::Unknown)
+                        && cache::get::<bool>(&typed_done_key).await? != Some(true)
+                    {
+                        dispatch_parsed(typed).await?;
+                        cache::put(&typed_done_key, true, dedup_duration).await?;
+                    }
+
+                    cache::put(&dedup_key, true, dedup_duration).await?;
+                    Ok(false)
+                },
+            )
+            .await
         })
         .await;
 
@@ -376,7 +401,7 @@ fn parse_typed_event(
                 webhook_id: webhook_id.to_owned(),
                 webhook_timestamp,
                 email_id: req_str(&data, "email_id")?,
-                to: opt_str_list(&data, "to"),
+                to: req_recipients(&data)?,
                 bounce_type: bounce.and_then(|b| opt_str(b, "type")),
                 bounce_sub_type: bounce.and_then(|b| opt_str(b, "subType")),
                 bounce_message: bounce.and_then(|b| opt_str(b, "message")),
@@ -387,7 +412,7 @@ fn parse_typed_event(
             webhook_id: webhook_id.to_owned(),
             webhook_timestamp,
             email_id: req_str(&data, "email_id")?,
-            to: opt_str_list(&data, "to"),
+            to: req_recipients(&data)?,
             raw: data,
         })),
         "email.opened" => Ok(ParsedTypedEvent::Opened(ResendEmailOpened {
@@ -448,6 +473,26 @@ fn req_str(value: &Value, key: &str) -> Result<String, WebhookError> {
     opt_str(value, key).ok_or(WebhookError::InvalidEventData)
 }
 
+fn req_recipients(data: &Value) -> Result<Vec<String>, WebhookError> {
+    let entries = match data.get("to") {
+        Some(Value::Array(values)) if !values.is_empty() => values,
+        Some(Value::String(s)) if !s.trim().is_empty() => return Ok(vec![s.trim().to_owned()]),
+        _ => return Err(WebhookError::InvalidEventData),
+    };
+
+    entries
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .ok_or(WebhookError::InvalidEventData)
+        })
+        .collect()
+}
+
 fn opt_str_list(value: &Value, key: &str) -> Vec<String> {
     match value.get(key) {
         Some(Value::Array(arr)) => arr
@@ -459,5 +504,93 @@ fn opt_str_list(value: &Value, key: &str) -> Vec<String> {
             .collect(),
         Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_owned()],
         _ => Vec::new(),
+    }
+}
+
+async fn run_with_lock_renewal<T, Fut>(
+    lock: &cache::Lock,
+    renew_interval: Duration,
+    work: Fut,
+) -> laravel::Result<T>
+where
+    Fut: Future<Output = laravel::Result<T>>,
+{
+    tokio::pin!(work);
+    let mut ticker = tokio::time::interval(renew_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = ticker.tick() => {
+                match lock.refresh().await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            lock_name = %lock.name(),
+                            "In-flight Resend webhook lock was lost before processing completed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            lock_name = %lock.name(),
+                            error = %err,
+                            "Failed to renew in-flight Resend webhook lock"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ResendServiceProvider;
+
+    fn lock_test_app() -> Application {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(ResendServiceProvider);
+            })
+            .with_envs([
+                ("CACHE_STORE", "memory"),
+                ("RESEND_API_KEY", "re_test_123456"),
+                ("RESEND_WEBHOOKS_ENABLED", "false"),
+            ])
+            .create()
+    }
+
+    #[laravel::test(app = lock_test_app)]
+    async fn inflight_lock_renewal_prevents_concurrent_reacquisition_past_initial_ttl(
+        _app: Application,
+    ) -> laravel::Result<()> {
+        let key = "resend:webhook:inflight:test_renew_1";
+        let lock = cache::lock(key, Duration::from_millis(120))?;
+        let acquired = lock
+            .get(|| async {
+                run_with_lock_renewal(&lock, Duration::from_millis(40), async {
+                    // Sleep well past the initial 120ms lease so renewal must have fired.
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    let contender = cache::lock(key, Duration::from_millis(120))?;
+                    assert!(
+                        !contender.acquire().await?,
+                        "contender must not acquire lock while renewal keeps lease alive"
+                    );
+                    Ok(())
+                })
+                .await
+            })
+            .await?;
+        assert!(acquired.is_some());
+
+        // After completion, the lock is released cleanly.
+        let after = cache::lock(key, Duration::from_millis(120))?;
+        assert!(after.acquire().await?);
+        assert!(after.release().await?);
+        Ok(())
     }
 }
